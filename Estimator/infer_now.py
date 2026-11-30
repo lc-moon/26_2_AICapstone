@@ -118,8 +118,8 @@ def weather_recent(cam, now):
     last = None
     with open(p, encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
-            if r["camera_id"] == cam and r["mode"] == "live" and r["humidity"]:
-                last = r
+            if r["camera_id"] == cam and r["mode"] == "live" and r["humidity"] and (last is None or r["captured_at"] >= last["captured_at"]):
+                last = r                               # 정기 추정이 최신 회차부터 처리하므로(11/30) 파일 순서가 아니라 촬영 시각으로
     if last is None or now - datetime.strptime(last["captured_at"], "%Y-%m-%d %H:%M:%S") > timedelta(minutes=RECENT_MIN):
         return None
     if "레이더" in last["status"]:
@@ -209,6 +209,7 @@ def main():
     meta = json.loads((ONNX_DIR / f"{MODEL}.json").read_text(encoding="utf-8"))
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
+    opts.enable_cpu_mem_arena = False                  # estimate.py와 같게(최대 메모리 −49MB, 11/30 PC 측정)
     sess = ort.InferenceSession(str(ONNX_DIR / f"{MODEL}.onnx"), opts, providers=["CPUExecutionProvider"])
     steps["load_model"] = time.perf_counter() - t
     mem["available_after_load_mb"] = mem_available_mb()

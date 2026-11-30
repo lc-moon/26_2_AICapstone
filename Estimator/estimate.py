@@ -19,6 +19,10 @@
 # 실시간에는 쓸 수 없다(10/18). 60분 강수량은 1~2분 뒤 올라와 늘 있고, 레이더는 4~5분(늦으면 10분 넘게) 뒤 올라오고 빈 응답이 잦다(10/19).
 # 그래서 레이더는 기다리지 않는다 — 처리할 때 와 있으면 보태고, 없으면 60분 강수량으로 판단한다.
 # 기다리는 건 60분 강수량이 결측이고 레이더도 없을 때뿐이다(회차 15분 뒤까지 1분마다). 그래도 없으면 일단 추정한다(10/18 결정)
+#
+# 밀렸을 때 (2026-11-30, 11/28~11/30 장애 뒤): 사진 한 장 끝날 때마다 estimates.csv에 바로 적고(중간에 잘려도 남는다),
+# 최신 회차부터 처리하고, 실행 시작 BUDGET_MIN분이 지나면 새 사진은 다음 실행으로 넘긴다(systemd TimeoutStartSec 15분에 잘리지 않게).
+# 찍혔는데 ALERT_MIN분 넘게 처리 안 된 사진이 있으면 Discord에 한 번 알리고, 풀리면 한 번 알린다(docs/운영.md)
 import argparse
 import csv
 import html
@@ -26,6 +30,7 @@ import json
 import os
 import sys
 import time
+T_START = time.time()                                  # 시간 예산 기준. 무거운 import(스왑 중이면 수십 초)도 예산에 넣는다
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -52,6 +57,10 @@ START_MIN = 5         # 회차 이만큼 뒤부터 처리한다
 QUICK_MIN = 15        # 회차 이만큼 뒤까지는 1분마다 다시 본다. 레이더는 15분이면 99% 올라온다(10/19 실측)
 RADAR_MMH = 0.5       # 레이더 강우강도 이 이상이면 비. 10/18 비 온 날 대조에서 비 99%, 헛걸림 4.5%
 HUMIDITY_MAX = 95     # 학습에서 뺀 조건 (Model/baseline.py)
+LOOKBACK_H = 2        # 찍은 지 이만큼 안 된 사진만 처리한다. 그보다 오래된 행은 읽지도 않는다(CSV가 날마다 커져 메모리를 먹는다)
+BUDGET_MIN = 10       # 실행 시작 이만큼 뒤에는 새 사진을 시작하지 않는다. 사진 한 장 최악 약 2.5분(습도 API 재시도 3번×45초)
+                      # + 전송 35초를 더해도 TimeoutStartSec 15분(deploy/install_estimator.sh) 안에 끝나게
+ALERT_MIN = 40        # 찍혔는데 이만큼 넘게 기록 안 된 사진이 있으면 Discord 알림
 TOP = 0.6             # ⑤ 위쪽 60%
 DISPLAY_W, DISPLAY_H, MOSAIC = 640, 360, 24   # 서비스 화면용 사본: 위쪽 60%는 그대로, 아래 40%는 24px 굵은 모자이크(번호판)
 FIELDS = ["captured_at", "camera_id", "name", "image", "humidity", "rain", "pm25_est", "status", "mode", "estimated_at"]
@@ -193,17 +202,18 @@ class Radar:
         return self.cache[k]
 
 
-def read_log():
+def read_log(since=""):
+    """since('YYYY-MM-DD HH:MM:SS')보다 먼저 찍은 행은 버린다. 시각 문자열은 그대로 크기 비교가 된다"""
     with open(LOG, encoding="utf-8-sig", newline="") as f:
-        return [r for r in csv.DictReader(f) if r["result"] == "success" and r["file_name"]]
+        return [r for r in csv.DictReader(f) if r["result"] == "success" and r["file_name"] and r["captured_at"] >= since]
 
 
-def read_done():
+def read_done(since=""):
     p = OUT / "estimates.csv"
     if not p.exists():
         return {}
     with open(p, encoding="utf-8-sig", newline="") as f:
-        return {r["image"]: r for r in csv.DictReader(f) if r["mode"] == "live"}
+        return {r["image"]: r for r in csv.DictReader(f) if r["mode"] == "live" and r["captured_at"] >= since}
 
 
 def append(rows):
@@ -217,10 +227,11 @@ def append(rows):
 
 
 def render(rows, mode):
-    """카메라별 최신 한 줄씩 → index.html (숫자만)"""
+    """카메라별 최신 한 줄씩 → index.html (숫자만). 최신 회차부터 처리하므로 파일 순서가 아니라 촬영 시각으로 고른다"""
     latest = {}
     for r in rows:
-        latest[r["camera_id"]] = r
+        if r["camera_id"] not in latest or r["captured_at"] >= latest[r["camera_id"]]["captured_at"]:
+            latest[r["camera_id"]] = r
     cells = "".join(
         f"<tr><td>{html.escape(r['camera_id'])}</td><td>{html.escape(r['name'])}</td><td>{r['captured_at'][5:16]}</td>"
         f"<td class=v>{r['pm25_est'] or '-'}</td><td>{html.escape(r['status'])}</td><td>{r['humidity']}</td></tr>"
@@ -234,54 +245,70 @@ def render(rows, mode):
     (OUT / "index.html").write_text(page, encoding="utf-8")
 
 
-def estimate(todo, mode, key):
+def estimate(todo, mode, key, deadline=None, spent=None):
+    """사진마다 한 줄씩 내놓는다(받는 쪽이 바로 저장). deadline(time.time() 기준)이 지나면 새 사진은 시작하지 않는다.
+    spent(dict)에 걸린 시간을 나눠 더한다 — api: 습도·레이더 조회, load: 모델 읽기, infer: 사진 읽기·전처리·추론.
+    느려졌을 때 기상청 API 탓인지 메모리(스왑) 탓인지 estimator.log만 보고 가르려고 둔다(11/30)"""
+    spent = {} if spent is None else spent
+    spent.update(api=0.0, infer=0.0)
+    t0 = time.time()
     import onnxruntime as ort
     meta = json.loads((ONNX_DIR / f"{MODEL}.json").read_text(encoding="utf-8"))
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
+    opts.enable_cpu_mem_arena = False                  # 최대 메모리 309→260MB, 사진당 0.22→0.24초, 값은 같음(11/30 PC 측정)
     sess = ort.InferenceSession(str(ONNX_DIR / f"{MODEL}.onnx"), opts, providers=["CPUExecutionProvider"])
+    spent["load"] = time.time() - t0
     stations = json.loads(STATIONS.read_text(encoding="utf-8"))
     hum, radar = Humidity(key), Radar(key)
     now = datetime.now()
-    out = []
-    for r in todo:
+    for i, r in enumerate(todo):
+        if deadline is not None and time.time() >= deadline:
+            print(f"{datetime.now():%H:%M} 시간 예산 {BUDGET_MIN}분 — 남은 {len(todo) - i}장은 다음 실행에")
+            return
         t = datetime.strptime(r["captured_at"], "%Y-%m-%d %H:%M:%S")
         late = now - datetime.strptime(r["scheduled_at"], "%Y-%m-%d %H:%M:%S") > timedelta(minutes=QUICK_MIN)
         row = {"captured_at": r["captured_at"], "camera_id": r["cctv_id"], "name": r["name"], "image": r["file_name"],
                "humidity": "", "rain": "", "pm25_est": "", "mode": mode, "estimated_at": now.strftime("%Y-%m-%d %H:%M:%S")}
         stn = stations.get(r["cctv_id"])
+        w0 = time.time()
         v = hum.get(stn, t) if stn else (None, None)
+        spent["api"] += time.time() - w0
         if v is None or v[0] is None:
             if mode == "live" and now - t < timedelta(minutes=GIVE_UP_MIN):
                 continue                                   # 아직 안 올라왔거나 조회 실패 → 다음 번에 다시
-            out.append({**row, "status": "습도 결측"})
+            yield {**row, "status": "습도 결측"}
             continue
         rn60 = v[1]
+        w0 = time.time()
         rd = None if rn60 is not None and rn60 > 0 else radar.get(stn, t)     # 강수량이 이미 비면 레이더는 안 묻는다
+        spent["api"] += time.time() - w0
         if rn60 is None and rd is None and mode == "live" and not late:
             continue                                       # 비를 판단할 근거가 둘 다 없다 → 회차 15분 뒤까지 1분마다 다시
         row["humidity"] = v[0]
         row["rain"] = ("60분 결측" if rn60 is None else f"60분 {rn60}mm") +             ("" if rn60 is not None and rn60 > 0 else " · 레이더 결측" if rd is None else f" · 레이더 {rd}mm/h")
         if rn60 is not None and rn60 > 0:
-            out.append({**row, "status": "비(60분 강수량) — 추정 안 함"})
+            yield {**row, "status": "비(60분 강수량) — 추정 안 함"}
             continue
         if rd is not None and rd >= RADAR_MMH:
-            out.append({**row, "status": "비(레이더) — 추정 안 함"})
+            yield {**row, "status": "비(레이더) — 추정 안 함"}
             continue                                       # 둘 다 결측이면 확인할 수 없어 일단 추정한다(10/18 결정)
         if v[0] >= HUMIDITY_MAX:
-            out.append({**row, "status": f"습도 {HUMIDITY_MAX}% 이상 — 추정 안 함"})
+            yield {**row, "status": f"습도 {HUMIDITY_MAX}% 이상 — 추정 안 함"}
             continue
+        w0 = time.time()
         x, scene = preprocess(IMAGES / r["file_name"], meta)
         if x is None:
-            out.append({**row, "status": "사진 읽기 실패"})
+            spent["infer"] += time.time() - w0
+            yield {**row, "status": "사진 읽기 실패"}
             continue
         feeds = {"image": x}
         if meta["weather"]:                            # 습도를 입력으로 받는 모델만. 95% 거르기는 위에서 모델과 상관없이 한다
             feeds["weather"] = np.array([[v[0]]], dtype=np.float32)
         y = sess.run(None, feeds)[0][0, 0]
+        spent["infer"] += time.time() - w0
         pm = max(0.0, float(np.expm1(y) if meta["log_target"] else y))
-        out.append({**row, "pm25_est": f"{pm:.1f}", "status": "정상" if "없음" not in scene else "정상(글자 가림 없음)"})
-    return out
+        yield {**row, "pm25_est": f"{pm:.1f}", "status": "정상" if "없음" not in scene else "정상(글자 가림 없음)"}
 
 
 def check_preprocess(n=40):
@@ -316,6 +343,40 @@ def hold_lock():
     return fd
 
 
+def notify(text):
+    """수집기와 같은 Discord 웹훅(.env의 DISCORD_WEBHOOK_URL). 보냈거나 주소가 없으면 True, 전송 실패면 False(다음 실행에 다시)"""
+    url = env_value("DISCORD_WEBHOOK_URL")
+    if not url:
+        return True
+    try:
+        requests.post(url, json={"content": text[:1900]}, timeout=10).raise_for_status()
+        return True
+    except requests.RequestException as e:
+        print(f"{datetime.now():%H:%M} 알림 전송 실패: {type(e).__name__}")
+        return False
+
+
+def check_stall(log, done, now):
+    """찍혔는데 ALERT_MIN분 넘게 기록 안 된 사진이 있으면 ⚠️ 한 번, 풀리면 ✅ 한 번(수집기의 연속 실패·복구 알림과 같은 방식).
+    1분마다 새로 뜨는 프로세스라 알린 상태를 파일에 둔다. 사진이 있을 때만 판단하므로 밤에는 조용하다.
+    풀림은 '밀린 사진 없음 + 알린 뒤 새로 기록된 행 있음'으로 본다 — 처리 못 한 사진이 2시간 지나 목록에서 빠진 것만으로는 풀렸다고 하지 않는다"""
+    state_path = OUT / "alert.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else None
+    cut = (now - timedelta(minutes=ALERT_MIN)).strftime("%Y-%m-%d %H:%M:%S")
+    stuck = sorted(r["captured_at"] for r in log if r["scheduled_at"] and r["file_name"] not in done and r["captured_at"] <= cut)
+    if stuck and state is None:
+        msg = (f"⚠️ 추정기 밀림: 찍은 지 {ALERT_MIN}분 넘은 사진 {len(stuck)}장이 아직 처리 안 됨 (가장 오래된 {stuck[0][11:16]}). "
+               f"지도가 갱신되지 않고 있음 — estimator.log, journalctl -u pm-estimator 확인")
+        print(f"{now:%H:%M} {msg}")
+        if notify(msg):
+            state_path.write_text(json.dumps({"since": now.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+    elif not stuck and state is not None and any(r["estimated_at"] >= state["since"] for r in done.values()):
+        msg = f"✅ 추정기 복구: 밀린 사진 없음 ({state['since'][5:16]} 알림 뒤 {int((now - datetime.strptime(state['since'], '%Y-%m-%d %H:%M:%S')).total_seconds()) // 60}분)"
+        print(f"{now:%H:%M} {msg}")
+        if notify(msg):
+            state_path.unlink()
+
+
 def send_live():
     """서비스 백엔드로 전송(send.py). 파일은 이미 저장했으므로 전송 쪽 문제는 로그만 남기고 넘어간다"""
     try:
@@ -333,13 +394,18 @@ def main():
     if args.check_preprocess:
         return check_preprocess()
     OUT.mkdir(parents=True, exist_ok=True)
-    log = read_log()
     if args.latest:
+        log = read_log()
         last = max(r["scheduled_at"] for r in log)
         todo, mode = [r for r in log if r["scheduled_at"] == last], "test"
     else:
         now = datetime.now()
-        done, cut = read_done(), now - timedelta(minutes=WAIT_MIN)
+        since = (now - timedelta(hours=LOOKBACK_H)).strftime("%Y-%m-%d %H:%M:%S")
+        log, done, cut = read_log(since), read_done(since), now - timedelta(minutes=WAIT_MIN)
+        try:
+            check_stall(log, done, now)
+        except Exception as e:                         # 알림 문제로 추정이 멈추면 안 된다
+            print(f"{datetime.now():%H:%M} 밀림 검사 오류: {type(e).__name__}: {e}")
 
         def due(r):
             """회차 5~15분 뒤에는 매번(1분마다), 그 뒤 남은 사진(습도 결측 등)은 5분마다만"""
@@ -348,7 +414,8 @@ def main():
                 return False
             return age <= timedelta(minutes=QUICK_MIN) or now.minute % 5 == 0
         todo = [r for r in log if r["file_name"] not in done and r["scheduled_at"]
-                and now - timedelta(hours=2) <= datetime.strptime(r["captured_at"], "%Y-%m-%d %H:%M:%S") <= cut and due(r)]
+                and datetime.strptime(r["captured_at"], "%Y-%m-%d %H:%M:%S") <= cut and due(r)]
+        todo.sort(key=lambda r: (r["scheduled_at"], r["captured_at"]), reverse=True)   # 밀렸을 때 지도에 중요한 최신 회차부터
         mode = "live"
     if not todo:
         if mode == "test":                             # live는 1분마다 돌아 대부분 할 일이 없다. 로그를 채우지 않게 조용히 끝낸다
@@ -358,16 +425,22 @@ def main():
         return
     t0 = time.time()
     lock = hold_lock()                                 # noqa: F841  (끝날 때까지 쥐고 있는다)
-    rows = estimate(todo, mode, env_key())
-    append(rows)
-    try:
-        save_displays(rows)
-    except Exception as e:                             # 화면용 사본 문제로 추정·전송이 멈추면 안 된다
-        print(f"{datetime.now():%H:%M} 화면용 사진 저장 오류: {type(e).__name__}: {e}")
-    shown = rows if mode == "test" else list(read_done().values())
+    if mode == "live":                                 # 잠금을 기다리는 동안 다른 실행(손으로 돌린 것 등)이 처리했을 수 있다 → 두 번 적지 않게
+        done = read_done(since)
+        todo = [r for r in todo if r["file_name"] not in done]
+    rows, spent = [], {}
+    for row in estimate(todo, mode, env_key(), T_START + BUDGET_MIN * 60 if mode == "live" else None, spent):
+        append([row])                                  # 한 장마다 바로 적는다 — 중간에 잘려도 처리한 만큼은 남는다
+        rows.append(row)
+        try:
+            save_displays([row])
+        except Exception as e:                         # 화면용 사본 문제로 추정·전송이 멈추면 안 된다
+            print(f"{datetime.now():%H:%M} 화면용 사진 저장 오류: {type(e).__name__}: {e}")
+    shown = rows if mode == "test" else list(read_done(since).values())
     render(shown, mode)
     ok = sum(r["pm25_est"] != "" for r in rows)
-    print(f"{datetime.now():%H:%M} {mode}: 사진 {len(todo)}장 중 {len(rows)}장 기록 (추정 {ok}), {time.time() - t0:.1f}초")
+    print(f"{datetime.now():%H:%M} {mode}: 사진 {len(todo)}장 중 {len(rows)}장 기록 (추정 {ok}), {time.time() - t0:.1f}초"
+          f" (기상 API 대기 {spent.get('api', 0):.1f}초, 모델 읽기 {spent.get('load', 0):.1f}초, 추론 {spent.get('infer', 0):.1f}초)")
     if mode == "live":
         send_live()
 
