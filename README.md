@@ -60,6 +60,8 @@ C:\26_2_AICapstone\
 │  ├─ analyze_songui.py        PM2.5 등급 분포 분석
 │  ├─ s6_charts.py             원리 페이지 결과 그래프(오차 비교·습도 치우침) → data\review\s6\
 │  ├─ s6_roi.py                원리 페이지 방법 그림(맑은 날·탁한 날 + 위쪽 60%), --sheet: 카메라 고르기용
+│  ├─ s6_assets.py             원리 페이지 그림 재료(글자 없는 사진·열지도 층·숫자 JSON) → 서비스 저장소 web/about/ (GPU)
+│  ├─ m7_compare.py            실측 대조(M7): 서버 추정 기록과 측정소 실측을 날짜별·모델별로 → data.json의 compare
 │  └─ station_floor.py         이웃 측정소를 답으로 냈을 때 오차(3.24)·측정소끼리 차이 — 원리 페이지 인용 숫자
 │
 ├─ Model\               로컬 학습 (RTX 3060 Ti). VM에는 올리지 않음
@@ -226,6 +228,17 @@ python Tools\station_floor.py       이웃 측정소 실측을 답으로 낸 MAE
 ```
 
 결과 절 Grad-CAM 그림(`4_gradcam.png`)은 `Model\gradcam_pairs.py --stack 103`으로 그립니다.
+
+**2026-11-10부터 원리 페이지는 위 그림 파일 대신 페이지가 직접 그립니다.** 사진에 글자를 넣지 않고, 칩·표시선·그래프를 서비스 저장소 `web/about-viz.mjs`가 사이트 글꼴(Pretendard)과 색으로 그립니다(다크 모드·움직임 포함). 그 재료는 아래 하나로 다시 만듭니다. 사진 쌍과 가림 규칙은 `gradcam_pairs.py`, 숫자는 `s6_charts.py`와 같습니다.
+
+```
+python Tools\s6_assets.py           79번(방법)·103번(결과) 맑은 날·탁한 날 사진, 103번 열지도 층(투명), 그래프 숫자
+                                    → 서비스 저장소 web/about/img/s6_*.webp, web/about/data.json (GPU, 학습과 동시에 돌리지 않음)
+python Tools\m7_compare.py          실측 대조(M7): 서버 estimates.csv(live·정상)와 측정소 실측을 날짜별·모델별·습도별로
+                                    → data.json의 compare. 실측은 정답과 같은 규칙(정한 측정소, 사진이 속한 1시간 값, 없으면 뺌)
+```
+
+`m7_compare.py`를 돌리기 전에 서버에서 두 파일을 받아 둔다: `~/26_2_AICapstone/data/estimates/estimates.csv` → `data\estimates\estimates_vm_1110.csv`, DB `observations`를 CSV로 → `data\labels\raw\observations_db_1110.csv`(실측 11/2까지는 `labels.csv`, 그 뒤는 DB. 겹치는 981개 시간값은 모두 같았다, 11/10).
 
 ---
 
