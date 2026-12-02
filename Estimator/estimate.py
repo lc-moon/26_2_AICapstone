@@ -6,7 +6,9 @@
 #   python Estimator/estimate.py --check-preprocess   PC 전용. 학습 때 만든 사진 사본과 전처리가 같은지 비교
 #
 # 입력: data/logs/capture_log.csv·data/images/ (수집기), Model/text_mask/{장면}.png, Estimator/stations.json
-#       data/model/onnx/{모델}.onnx·.json (Estimator/export_onnx.py, scp로 옮김), .env의 KMA_HUB_KEY (AWS 매분자료)
+#       data/model/onnx/{모델}.onnx·.json (Estimator/export_onnx.py, scp로 옮김)
+#       data/weather_min/ (Estimator/fetch_weather.py가 1분마다 받아 둔 AWS 1분 습도·강수량, 12/2부터. --latest는 기상청에 직접 묻는다)
+#       .env의 KMA_HUB_KEY (레이더, --latest의 습도)
 # 결과: data/estimates/estimates.csv  사진마다 한 줄 (추정값 또는 추정 안 한 사유)
 #       data/estimates/index.html     카메라별 최신 값 (web 서비스가 127.0.0.1:8080으로 보여 준다. SSH 터널로 본다)
 #       서비스 백엔드로 전송 (send.py, live만. .env에 주소·토큰이 있을 때. 실패해도 위 파일은 그대로)
@@ -128,8 +130,26 @@ def preprocess(path, meta):
     return x.transpose(2, 0, 1)[None], scene if mp.exists() else f"{scene}(글자 가림 없음)"
 
 
+class WeatherFile:
+    """정기 실행(live)의 습도·60분 강수량: fetch_weather.py가 1분마다 받아 둔 data/weather_min/에서 읽는다(12/2).
+    기상청 API를 여기서 부르지 않는다 — API가 30초씩 끌다 빈 응답을 주는 날 추정기가 그 자리에 붙잡혀 실행 한 번에 10분을 쓰고
+    사진을 못 하던 것(12/1~12/2)을 떼어 냈다. 그 분 값이 아직 없으면 None → 다음 실행에 다시(지금까지와 같다)"""
+
+    def __init__(self):
+        now = datetime.now()
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import fetch_weather
+        self.rows = fetch_weather.load([now - timedelta(days=1), now])
+
+    def get(self, stn, t):
+        return self.rows.get((stn, t.strftime("%Y%m%d%H%M")))
+
+    def last_minute(self):
+        return max((m for _, m in self.rows), default=None)
+
+
 class Humidity:
-    """관측소·시간별 1분값을 한 번에 받아 둔다. 실패하면 None (live는 다음 번에 다시).
+    """--latest(손으로 돌리는 확인용)의 습도: 관측소·시간별 1분값을 기상청에 직접 물어 받는다. 실패하면 None.
     API가 가끔 30초 걸려 빈 응답(머리말만)을 준다(10/13 실측). 특히 아직 오지 않은 분까지 범위에 넣으면 그렇다.
     그래서 범위를 필요한 분까지만 잡고, 자료 줄이 하나도 없으면 실패로 보고 다시 묻는다"""
 
@@ -247,7 +267,7 @@ def render(rows, mode):
 
 def estimate(todo, mode, key, deadline=None, spent=None):
     """사진마다 한 줄씩 내놓는다(받는 쪽이 바로 저장). deadline(time.time() 기준)이 지나면 새 사진은 시작하지 않는다.
-    spent(dict)에 걸린 시간을 나눠 더한다 — api: 습도·레이더 조회, load: 모델 읽기, infer: 사진 읽기·전처리·추론.
+    spent(dict)에 걸린 시간을 나눠 더한다 — api: 습도(live는 파일이라 거의 0)·레이더 조회, load: 모델 읽기, infer: 사진 읽기·전처리·추론.
     느려졌을 때 기상청 API 탓인지 메모리(스왑) 탓인지 estimator.log만 보고 가르려고 둔다(11/30)"""
     spent = {} if spent is None else spent
     spent.update(api=0.0, infer=0.0)
@@ -260,7 +280,7 @@ def estimate(todo, mode, key, deadline=None, spent=None):
     sess = ort.InferenceSession(str(ONNX_DIR / f"{MODEL}.onnx"), opts, providers=["CPUExecutionProvider"])
     spent["load"] = time.time() - t0
     stations = json.loads(STATIONS.read_text(encoding="utf-8"))
-    hum, radar = Humidity(key), Radar(key)
+    hum, radar = (WeatherFile() if mode == "live" else Humidity(key)), Radar(key)
     now = datetime.now()
     for i, r in enumerate(todo):
         if deadline is not None and time.time() >= deadline:
@@ -365,8 +385,10 @@ def check_stall(log, done, now):
     cut = (now - timedelta(minutes=ALERT_MIN)).strftime("%Y-%m-%d %H:%M:%S")
     stuck = sorted(r["captured_at"] for r in log if r["scheduled_at"] and r["file_name"] not in done and r["captured_at"] <= cut)
     if stuck and state is None:
-        msg = (f"⚠️ 추정기 밀림: 찍은 지 {ALERT_MIN}분 넘은 사진 {len(stuck)}장이 아직 처리 안 됨 (가장 오래된 {stuck[0][11:16]}). "
-               f"지도가 갱신되지 않고 있음 — estimator.log, journalctl -u pm-estimator 확인")
+        lm = WeatherFile().last_minute()                       # 기상값이 끊긴 것(기상청 쪽)인지 바로 보이게
+        msg = (f"⚠️ 추정기 밀림: 찍은 지 {ALERT_MIN}분 넘은 사진 {len(stuck)}장이 아직 처리 안 됨 (가장 오래된 {stuck[0][11:16]}, "
+               f"기상값 마지막 {f'{lm[8:10]}:{lm[10:12]}' if lm else '없음'}). "
+               f"지도가 갱신되지 않고 있음 — estimator.log, weather_min.log, journalctl -u pm-estimator 확인")
         print(f"{now:%H:%M} {msg}")
         if notify(msg):
             state_path.write_text(json.dumps({"since": now.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
