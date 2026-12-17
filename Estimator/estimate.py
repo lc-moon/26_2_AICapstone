@@ -55,6 +55,9 @@ AWS_MIN = "https://apihub.kma.go.kr/api/typ01/cgi-bin/url/nph-aws2_min"
 RADAR = "https://apihub.kma.go.kr/api/typ01/cgi-bin/url/nph-rdr_cmp_aws_pt_data"   # AWS지점별 레이더 합성, 5분 간격
 WAIT_MIN = 3          # 1분 습도는 1~2분 뒤에 올라온다(10/13 실측). 찍은 지 이만큼 지난 사진만 처리
 GIVE_UP_MIN = 60      # 이만큼 지나도 습도가 없으면 '습도 결측'으로 남기고 넘어간다
+SETTLE_MIN = 12       # live: 그 분 기상값은 받았는데 습도만 비었으면 이만큼 뒤에 바로 '습도 결측'. fetch_weather.py가 빈 습도를
+                      # 다시 받는 건 10분(RECHECK_MIN)까지라 그 뒤로는 기다려도 안 바뀐다. 관측소 631이 습도를 -99.9로 줄 때
+                      # 60분 기다리느라 40분 밀림 알림이 날마다 울렸다(12/14~12/17)
 START_MIN = 5         # 회차 이만큼 뒤부터 처리한다
 QUICK_MIN = 15        # 회차 이만큼 뒤까지는 1분마다 다시 본다. 레이더는 15분이면 99% 올라온다(10/19 실측)
 RADAR_MMH = 0.5       # 레이더 강우강도 이 이상이면 비. 10/18 비 온 날 대조에서 비 99%, 헛걸림 4.5%
@@ -295,7 +298,8 @@ def estimate(todo, mode, key, deadline=None, spent=None):
         v = hum.get(stn, t) if stn else (None, None)
         spent["api"] += time.time() - w0
         if v is None or v[0] is None:
-            if mode == "live" and now - t < timedelta(minutes=GIVE_UP_MIN):
+            settled = mode == "live" and v is not None and now - t >= timedelta(minutes=SETTLE_MIN)   # 받은 분인데 습도만 빔
+            if mode == "live" and now - t < timedelta(minutes=GIVE_UP_MIN) and not settled:
                 continue                                   # 아직 안 올라왔거나 조회 실패 → 다음 번에 다시
             yield {**row, "status": "습도 결측"}
             continue
